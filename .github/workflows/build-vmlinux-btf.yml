@@ -1,0 +1,215 @@
+name: Build OpenWrt 25.12.7 x86_64 vmlinux-btf
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build matching vmlinux-btf APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      OPENWRT_VERSION: "25.12.7"
+      KERNEL_VERSION: "6.12.122"
+      EXPECTED_KERNEL_DEP: "6.12.122~4ccadfe0a10b67abfe7925d582844108-r1"
+      SDK_NAME: "openwrt-sdk-25.12.7-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+      SDK_URL: "https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/openwrt-sdk-25.12.7-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+      SDK_SHA256: "361302a2b1b006e4391155ad604f14f394f6e2d7ce6e196a959c786158e5dde7"
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream DAE package sources
+        uses: actions/checkout@v4
+        with:
+          repository: daeuniverse/openwrt-packages
+          ref: main
+          path: upstream
+
+      - name: Install host build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dwarves zstd tar curl ca-certificates file \
+            build-essential bzip2 perl python3 rsync unzip git
+
+      - name: Download and verify official OpenWrt SDK
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 3 "${SDK_URL}" -o "${SDK_NAME}"
+          echo "${SDK_SHA256}  ${SDK_NAME}" | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf "${SDK_NAME}" -C sdk
+          SDK_DIR="$(find "$PWD/sdk" -mindepth 1 -maxdepth 1 -type d -name 'openwrt-sdk-*' | head -n1)"
+          test -n "${SDK_DIR}"
+          echo "SDK_DIR=${SDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Locate the exact SDK kernel headers and toolchain
+        run: |
+          set -euo pipefail
+          KDIR=""
+          while IFS= read -r candidate; do
+            if [ -f "${candidate}/include/generated/autoconf.h" ]; then
+              KDIR="${candidate}"
+              break
+            fi
+          done < <(find "${SDK_DIR}/build_dir" -maxdepth 4 -type d -path '*linux-*/linux-*' | sort)
+
+          if [ -z "${KDIR}" ]; then
+            echo "::error::Prepared kernel headers were not found in the official SDK"
+            exit 1
+          fi
+
+          KERNEL_RELEASE=""
+          if [ -f "${KDIR}/include/config/kernel.release" ]; then
+            KERNEL_RELEASE="$(cat "${KDIR}/include/config/kernel.release")"
+          elif [ -f "${KDIR}/include/generated/utsrelease.h" ]; then
+            KERNEL_RELEASE="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' "${KDIR}/include/generated/utsrelease.h")"
+          fi
+          if [ -z "${KERNEL_RELEASE}" ]; then
+            echo "::error::Could not determine the SDK kernel release string"
+            exit 1
+          fi
+
+          CROSS_GCC="$(find "${SDK_DIR}"/staging_dir/toolchain-*/bin -maxdepth 1 -name '*-openwrt-linux-musl-gcc' | head -n1)"
+          test -n "${CROSS_GCC}"
+          TOOLCHAIN_BIN="$(dirname "${CROSS_GCC}")"
+          CROSS_COMPILE="${TOOLCHAIN_BIN}/$(basename "${CROSS_GCC}" | sed 's/gcc$//')"
+          STAGING_DIR="$(find "${SDK_DIR}/staging_dir" -mindepth 1 -maxdepth 1 -type d -name 'target-*' | head -n1)"
+          test -n "${STAGING_DIR}"
+
+          {
+            echo "KDIR=${KDIR}"
+            echo "KERNEL_RELEASE=${KERNEL_RELEASE}"
+            echo "CROSS_COMPILE=${CROSS_COMPILE}"
+            echo "STAGING_DIR=${STAGING_DIR}"
+            echo "STAGING_DIR_HOST=${SDK_DIR}/staging_dir/host"
+          } >> "$GITHUB_ENV"
+          echo "${TOOLCHAIN_BIN}" >> "$GITHUB_PATH"
+
+          echo "SDK kernel tree: ${KDIR}"
+          echo "SDK kernel release: ${KERNEL_RELEASE}"
+          echo "${CROSS_COMPILE}gcc --version:"
+          "${CROSS_COMPILE}gcc" --version | head -n1
+
+      - name: Compile BTF stubs against the 25.12.7 kernel headers
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/btf"
+          mkdir -p "${OUT}"
+
+          btf_cflags=(
+            -nostdinc
+            -isystem "$("${CROSS_COMPILE}gcc" -print-file-name=include)"
+            -D__KERNEL__
+            -include "${KDIR}/include/linux/kconfig.h"
+          )
+          for extra in "${KDIR}/include/linux/compiler-version.h" "${KDIR}/include/linux/compiler_types.h"; do
+            if [ -f "${extra}" ]; then
+              btf_cflags+=(-include "${extra}")
+            fi
+          done
+          btf_cflags+=(
+            -I"${KDIR}/arch/x86/include"
+            -I"${KDIR}/arch/x86/include/generated"
+            -I"${KDIR}/include"
+            -I"${KDIR}/include/generated"
+            -I"${KDIR}/arch/x86/include/uapi"
+            -I"${KDIR}/arch/x86/include/generated/uapi"
+            -I"${KDIR}/include/uapi"
+            -I"${KDIR}/include/generated/uapi"
+            -I"${KDIR}"
+            -std=gnu11 -funsigned-char -fshort-wchar -fno-common -fno-PIE
+            -O2 -g -gdwarf-4 -fno-eliminate-unused-debug-types
+            -Wno-error -Wno-unused-function -Wno-unused-variable
+          )
+
+          "${CROSS_COMPILE}gcc" "${btf_cflags[@]}" -c upstream/src/shadow_btf_core.c -o "${OUT}/shadow_btf_core.o"
+
+          # These optional type groups may not compile for every kernel configuration.
+          for unit in modules private; do
+            if ! "${CROSS_COMPILE}gcc" "${btf_cflags[@]}" -c "upstream/src/shadow_btf_${unit}.c" -o "${OUT}/shadow_btf_${unit}.o" 2>"${OUT}/${unit}.err"; then
+              echo "::warning::Optional ${unit} BTF stubs did not compile; continuing with core types"
+              sed -n '1,20p' "${OUT}/${unit}.err" || true
+              rm -f "${OUT}/shadow_btf_${unit}.o"
+            fi
+          done
+
+          objs=()
+          for obj in "${OUT}"/shadow_btf_*.o; do
+            [ -f "${obj}" ] && objs+=("${obj}")
+          done
+          "${CROSS_COMPILE}ld" -r -o "${OUT}/shadow_btf.o" "${objs[@]}"
+          "${CROSS_COMPILE}readelf" -S "${OUT}/shadow_btf.o" | grep -q '\.debug_info'
+
+      - name: Encode and validate detached BTF
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/btf"
+          if pahole --help 2>&1 | grep -q -- '--btf_encode_detached'; then
+            pahole --btf_encode_detached="${OUT}/vmlinux" "${OUT}/shadow_btf.o"
+          else
+            pahole -J "${OUT}/shadow_btf.o"
+            "${CROSS_COMPILE}objcopy" --dump-section .BTF="${OUT}/vmlinux" "${OUT}/shadow_btf.o"
+          fi
+
+          python3 - "${OUT}/vmlinux" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          if len(data) < 24:
+              raise SystemExit("BTF blob is too short")
+          magic, version, flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack("<HBBIIIII", data[:24])
+          if magic != 0xEB9F or type_len == 0:
+              raise SystemExit("Invalid or empty BTF blob")
+          print(f"Valid BTF: version={version}, types={type_len}, strings={str_len}, bytes={len(data)}")
+          PY
+          pahole -C sk_buff "${OUT}/shadow_btf.o" >/dev/null
+          sha256sum "${OUT}/vmlinux"
+
+      - name: Build the vmlinux-btf APK with the official SDK
+        run: |
+          set -euo pipefail
+          cd "${SDK_DIR}"
+          printf 'src-link local %s\n' "${GITHUB_WORKSPACE}/upstream" > feeds.conf
+          ./scripts/feeds update local
+          ./scripts/feeds install -p local vmlinux-btf
+          echo "CONFIG_PACKAGE_vmlinux-btf=m" >> .config
+          make defconfig
+          VMLINUX_BTF_VERSION="${KERNEL_VERSION}" \
+          VMLINUX_BTF_KERNEL_RELEASE="${KERNEL_RELEASE}" \
+          VMLINUX_BTF_SRC="${RUNNER_TEMP}/btf/vmlinux" \
+            make package/vmlinux-btf/compile V=s
+
+      - name: Verify the package is locked to this router's exact kernel
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(find "${SDK_DIR}/bin/packages" -name 'vmlinux-btf-*.apk' | sort)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "::error::Expected one vmlinux-btf APK, found ${#packages[@]}"
+            exit 1
+          fi
+          APK="${SDK_DIR}/staging_dir/host/bin/apk"
+          info="$("${APK}" --allow-untrusted adbdump "${packages[0]}")"
+          printf '%s\n' "${info}"
+          if ! grep -Fq "kernel=${EXPECTED_KERNEL_DEP}" <<< "${info}"; then
+            echo "::error::The built package kernel dependency does not match the router's reported kernel build"
+            echo "::error::Expected: ${EXPECTED_KERNEL_DEP}"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${packages[0]}" dist/
+          (cd dist && sha256sum ./*.apk > SHA256SUMS)
+          cp "${RUNNER_TEMP}/btf/vmlinux" dist/vmlinux-btf-blob
+
+      - name: Upload APK and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-25.12.7-x86_64-vmlinux-btf-6.12.122
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
